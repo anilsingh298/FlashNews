@@ -1,0 +1,2 @@
+# FlashNews
+Flash News
