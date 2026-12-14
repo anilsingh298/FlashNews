@@ -18,6 +18,8 @@
     var player = null;
     var videoId = "";
     var progressTimer = null;
+    var captionsOn = false;
+    var endedSent = false;
 
     function post(msg) {
       try {
@@ -33,6 +35,15 @@
       return /^[\w-]{11}$/.test(id) ? id : "";
     }
 
+    function maybeEmitEnded(t, d, st) {
+      if (endedSent) return;
+      // ENDED state or near the end
+      if (st === 0 || (d > 2 && t >= d - 1.0)) {
+        endedSent = true;
+        post({ type: "fn-yt", event: "ended" });
+      }
+    }
+
     function startProgress() {
       if (progressTimer) clearInterval(progressTimer);
       progressTimer = setInterval(function () {
@@ -42,8 +53,41 @@
           var d = player.getDuration() || 0;
           var st = player.getPlayerState ? player.getPlayerState() : -1;
           post({ type: "fn-yt", event: "time", current: t, duration: d, state: st });
+          maybeEmitEnded(t, d, st);
         } catch (e) {}
-      }, 500);
+      }, 400);
+    }
+
+    function disableCaptionsHard() {
+      captionsOn = false;
+      try {
+        // Prefer unloading captions module entirely
+        try { player.unloadModule("captions"); } catch (e0) {}
+        try {
+          player.loadModule("captions");
+          player.setOption("captions", "track", {});
+          player.setOption("captions", "reload", true);
+        } catch (e1) {}
+        try { player.unloadModule("captions"); } catch (e2) {}
+      } catch (e) {}
+      post({ type: "fn-yt", event: "cc", on: false });
+    }
+
+    function setCaptions(on) {
+      if (!on) {
+        disableCaptionsHard();
+        return;
+      }
+      captionsOn = true;
+      try {
+        player.loadModule("captions");
+        try { player.setOption("captions", "fontSize", -1); } catch (e0) {}
+        player.setOption("captions", "track", { languageCode: "en" });
+        try { player.setOption("captions", "reload", true); } catch (e1) {}
+      } catch (e) {
+        post({ type: "fn-yt", event: "error", message: "cc: " + String(e) });
+      }
+      post({ type: "fn-yt", event: "cc", on: captionsOn });
     }
 
     function onYouTubeIframeAPIReady() {
@@ -53,6 +97,8 @@
         post({ type: "fn-yt", event: "error", message: "invalid id" });
         return;
       }
+      endedSent = false;
+      captionsOn = false;
 
       player = new YT.Player("player", {
         width: "100%",
@@ -67,11 +113,14 @@
           playsinline: 1,
           fs: 1,
           enablejsapi: 1,
+          cc_load_policy: 0,
+          iv_load_policy: 3,
           origin: location.origin
         },
         events: {
           onReady: function (e) {
             try {
+              disableCaptionsHard();
               e.target.mute();
               e.target.playVideo();
               setTimeout(function () {
@@ -79,21 +128,35 @@
                   e.target.unMute();
                   e.target.setVolume(100);
                   e.target.playVideo();
+                  disableCaptionsHard();
                 } catch (err) {}
               }, 600);
+              // Some videos re-enable captions after start — keep clearing
+              setTimeout(disableCaptionsHard, 1500);
+              setTimeout(disableCaptionsHard, 3500);
             } catch (err) {}
             startProgress();
             post({ type: "fn-yt", event: "ready", videoId: videoId });
           },
           onStateChange: function (e) {
             post({ type: "fn-yt", event: "state", state: e.data });
-            if (e.data === 0) post({ type: "fn-yt", event: "ended" });
+            if (e.data === 0) maybeEmitEnded(0, 1, 0);
             if (e.data === 1) {
               try { e.target.unMute(); } catch (err) {}
+              disableCaptionsHard();
+            }
+            // new video started
+            if (e.data === 1 || e.data === 3) {
+              // allow a future ended event after buffering/playing
             }
           },
           onError: function (e) {
             post({ type: "fn-yt", event: "error", code: e.data });
+            // skip broken video
+            if (!endedSent) {
+              endedSent = true;
+              post({ type: "fn-yt", event: "ended" });
+            }
           }
         }
       });
@@ -120,7 +183,13 @@
         else if (data.cmd === "unmute") {
           player.unMute();
           player.setVolume(100);
-        } else if (data.cmd === "load" && data.videoId && /^[\w-]{11}$/.test(data.videoId)) {
+        } else if (data.cmd === "ccToggle") {
+          setCaptions(!captionsOn);
+        } else if (data.cmd === "ccOn") setCaptions(true);
+        else if (data.cmd === "ccOff") setCaptions(false);
+        else if (data.cmd === "load" && data.videoId && /^[\w-]{11}$/.test(data.videoId)) {
+          endedSent = false;
+          captionsOn = false;
           videoId = data.videoId;
           player.loadVideoById({ videoId: videoId, startSeconds: 0 });
           setTimeout(function () {
